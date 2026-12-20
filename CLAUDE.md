@@ -53,8 +53,9 @@ host. A copy of katoptra/dispatch, which does the same for the katoptra mirrors.
   leaves that job unknown, asked again at the next tick. The zero time means GitHub has no
   run, and that job fires at once. `TestJobWithNoAnswerFromGitHubStaysUnknown` keeps an
   error from being read as "never ran".
-- **One job's silence never delays another.** The jobs the state holds are dispatched
-  before anything is asked. `LastRun` is one request with no retry, and the job asked first
+- **One job's silence never delays a job the state holds.** Those are dispatched before
+  anything is asked. An unknown job GitHub does answer for can wait behind the questions
+  about the others, 30 seconds for each that gets no answer. `LastRun` is one request with no retry, and the job asked first
   changes every tick, so a request that hangs cannot eat every tick's time.
   `TestJobOfTheStateStartsBeforeTheQuestions`, `TestJobWithNoAnswerDoesNotStopADifferentJob`
   and `TestQuestionsStartAtADifferentJobAtEachTick` hold it.
@@ -70,8 +71,10 @@ host. A copy of katoptra/dispatch, which does the same for the katoptra mirrors.
 - **After a boot a manual run looks like the scheduler's.** Both are `workflow_dispatch`
   runs, so a manual run after a job's latest due slot stands in for it, on `main` or any
   other branch.
-- **One way to a second run remains.** GitHub lists a new run a while after the dispatch;
-  if the first tick after a boot comes before it does, that tick fires the slot again.
+- **A boot can still give a slot a second run.** GitHub lists a new run a while after the
+  dispatch; if the first tick after a boot comes before it does, that tick fires the slot
+  again. So does a boot after someone deletes the run on GitHub, or changes the job's slots
+  or jitter, inside the same slot.
 - **`TestRandomHistories` plays the dispatch rules through random histories** of boots,
   manual runs, GitHub faults, clock difference and listing lag, jittered jobs included,
   against a model with its own slot arithmetic. `budget_test.go` covers a tick's time, with
@@ -103,7 +106,7 @@ host. A copy of katoptra/dispatch, which does the same for the katoptra mirrors.
   failing tick still reaches `/fail`.
 - **A tick short of time fires nothing.** The token and the questions spend the same two
   minutes as the dispatches, and a dispatch that runs out of time after its slot is recorded
-  loses the slot. With under a minute left (`dispatchTime`) the tick keeps what GitHub
+  loses the slot. With under 35 seconds left (`dispatchTime`) the tick keeps what GitHub
   answered, fires nothing, and leaves the slots to the next tick.
   `TestTickWithLittleTimeRecordsNoSlot` holds it.
 - **The binary is renamed in `postInstall`.** `buildGoModule` names it after the module

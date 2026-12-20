@@ -14,8 +14,8 @@ them.
 - A systemd timer on a NixOS host runs it every five minutes.
 - Each run starts any workflow that is due, then pings a healthcheck.
 - If the host goes down, each job that missed a run fires once when it comes back.
-- A job never fires twice for the same time slot, with one exception: a boot before
-  GitHub lists a run that was just started.
+- A job never fires twice for the same time slot, unless the host boots before GitHub
+  lists a run that was just started.
 - Its state lives in memory, never on disk, so a slow disk cannot make a run late.
 - After a boot it asks GitHub for each job's last run, so a boot or a new host never fires a
   job again.
@@ -59,7 +59,8 @@ The workflow needs three things that this repo can't check for you:
   instead. The scheduler starts runs but never sees whether they pass.
 
 The GitHub App also has to be installed on the repo. A change goes live when the host's
-flake lock moves to the new commit. A new job fires on the next tick.
+flake lock moves to the new commit. A new job fires on the next tick, unless GitHub
+already has a run for its latest slot.
 
 ## How it works
 
@@ -137,15 +138,16 @@ not hold as `unknown`.
 - **The healthcheck goes quiet.** The host or its timer is down. When it comes back, each
   job that missed a slot fires once.
 - **The healthcheck gets a `/fail` ping.** The error is in the ping body and in
-  `journalctl -u jshvn-dispatch -p err`. That slot is skipped, and the job runs again at
-  its next slot.
+  `journalctl -u jshvn-dispatch -p err`. If a workflow start failed, that slot is skipped
+  and the job runs again at its next slot; any earlier failure records no slot, and the
+  next tick tries again.
 - **A workflow start returns 404.** The repo's default branch isn't `main`, the workflow
   file isn't there, or the App isn't installed on the repo.
 - **Every tick fails on `state.json`.** The file is corrupt, and nothing runs until it is
   fixed. Repair it by hand or delete it. Deleting it has the next tick ask GitHub for each
   job's last run.
 - **The `/fail` ping says `last run of`.** GitHub did not answer about that job's runs, and
-  the job does not fire until it does; the other jobs are not held up. A 403 means the App
+  the job does not fire until it does; the jobs the state holds are not held up. A 403 means the App
   lacks the permission to read runs.
 
 ## Run your own

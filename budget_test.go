@@ -186,3 +186,57 @@ func TestTickWithLittleTimeRecordsNoSlot(t *testing.T) {
 		t.Errorf("workflow starts %v after %v; want %s at the start of the second tick\n%s", s.posts, s.after, hourly.ID(), out)
 	}
 }
+
+// slowToken is sim with a token that does not come at once: GitHub answers
+// the first fails installation requests with a 503.
+type slowToken struct {
+	s     *sim
+	fails int
+}
+
+func (f *slowToken) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(r.URL.Path, "/installation") && f.fails > 0 {
+		f.fails--
+		f.s.clock = f.s.clock.Add(300 * time.Millisecond)
+		return &http.Response{StatusCode: 503, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+	}
+	return f.s.RoundTrip(r)
+}
+
+// The token request gets three 503s and the retry after 40 s succeeds: 70 s of the tick gone,
+// 49 s left, and one workflow start takes 30 s at most. The tick must start the job. With
+// dispatchTime at a minute it starts nothing, and the token's last retry is wasted: 70 s
+// plus dispatchTime is more than githubBudget.
+func TestTokenFromTheLastRetryStartsTheJob(t *testing.T) {
+	dir := t.TempDir()
+	must(t, SaveState(dir, State{hourly.ID(): utc("2026-09-21T10:42:00Z")}))
+	s := &sim{}
+	s.clock = utc("2026-09-21T11:42:03Z")
+	s.start, s.limit = s.clock, s.clock.Add(githubBudget)
+	g := &GitHub{
+		API: "https://api.github.com", AppID: "123", Owner: "jshvn", Key: testKey, HTTP: &http.Client{Transport: &slowToken{s, 3}},
+		Sleep: func(d time.Duration) { s.clock = s.clock.Add(d) }, Now: time.Now,
+	}
+	var out bytes.Buffer
+	Tick(simCtx{context.Background(), s}, dir, []schedules.Job{hourly}, s.clock, g, false, &Log{Out: &out, Err: &out})
+	if strings.Join(s.posts, " ") != hourly.ID() {
+		t.Errorf("workflow starts %v, with %s of the tick left; want one for %s\n%s", s.posts, s.limit.Sub(s.clock), hourly.ID(), out.String())
+	}
+}
+
+// After a boot GitHub answers for the hourly job at once and never for two others. Those two
+// requests take 60 s and leave 59 s. The tick must start the hourly job: GitHub answered for
+// it in the first second. With dispatchTime at a minute it starts five minutes late.
+func TestTwoJobsWithNoAnswerDoNotMakeAnAnsweredJobLate(t *testing.T) {
+	dir := t.TempDir()
+	jobs := []schedules.Job{
+		hourly,
+		{Repo: "jshvn/a", File: "sync.yml", Slots: schedules.Hourly},
+		{Repo: "jshvn/b", File: "sync.yml", Slots: schedules.Hourly},
+	}
+	s := &sim{runs: map[string]string{hourly.ID(): lastRun("2026-09-21T10:42:05Z")}}
+	out := s.tick(dir, jobs, "2026-09-21T11:42:03Z")
+	if strings.Join(s.posts, " ") != hourly.ID() {
+		t.Errorf("workflow starts %v, with %s of the tick left; want one for %s at this tick\n%s", s.posts, s.limit.Sub(s.clock), hourly.ID(), out)
+	}
+}
