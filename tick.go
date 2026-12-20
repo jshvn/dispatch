@@ -17,12 +17,28 @@ import (
 // stateFile holds, per job id, the last slot that job was fired for.
 const stateFile = "state.json"
 
-// State maps a job id to the last slot fired for it, in UTC.
+// clockSkew is how far the host's clock may run ahead of GitHub's. A run carries GitHub's
+// time; one stamped up to this long before a slot is due still counts for that slot, so a
+// fast host clock cannot fire a slot twice.
+const clockSkew = time.Minute
+
+// tickInterval is the timer's interval in module.nix.
+const tickInterval = 5 * time.Minute
+
+// dispatchTime is the least time a tick must have left when it records its slots. The token
+// and the questions to GitHub spend the same time as the dispatches, and a dispatch that
+// runs out of it after its slot is recorded loses the slot. A tick with less fires nothing
+// and leaves the slots to the next one.
+const dispatchTime = time.Minute
+
+// State maps a job id to the last slot fired for it, in UTC. The zero time means GitHub has
+// no run for the job. A job with no entry is unknown: its last run has not been looked up,
+// and Tick asks GitHub.
 type State map[string]time.Time
 
-// LoadState reads dir's state file. A missing file is empty state, the first run; anything
-// unreadable or malformed is an error, never empty state, because empty state would fire
-// every job again for slots already sent.
+// LoadState reads dir's state file. A missing file is empty state, every job unknown: the
+// first tick after a boot. Anything unreadable or malformed is an error, never empty state:
+// a record that cannot be read is not one to carry on from.
 func LoadState(dir string) (State, error) {
 	b, err := os.ReadFile(filepath.Join(dir, stateFile))
 	if errors.Is(err, os.ErrNotExist) {
@@ -81,18 +97,16 @@ type Fire struct {
 	Slot time.Time
 }
 
-// Plan returns the jobs due at now: those with no recorded slot, or whose latest slot, its
-// jitter passed, is after the one recorded. However many slots a job missed, it is due
-// once, for the latest.
+// Plan returns the jobs due at now: those whose latest slot, its jitter passed, is after
+// the one recorded. However many slots a job missed, it is due once, for the latest. An
+// unknown job is never due.
 func Plan(jobs []schedules.Job, s State, now time.Time) (fires []Fire, warnings []string) {
 	for _, j := range jobs {
 		due, ok := j.Due(now)
-		if !ok {
-			continue
-		}
 		last, seen := s[j.ID()]
 		switch {
-		case !seen || due.After(last):
+		case !ok || !seen:
+		case due.After(last):
 			fires = append(fires, Fire{j, due})
 		case last.After(due):
 			warnings = append(warnings, fmt.Sprintf(
@@ -101,6 +115,13 @@ func Plan(jobs []schedules.Job, s State, now time.Time) (fires []Fire, warnings 
 		}
 	}
 	return fires, warnings
+}
+
+// slotOf is the slot a run of j counts for: the latest one whose wait had passed no more
+// than clockSkew after GitHub created the run.
+func slotOf(j schedules.Job, created time.Time) time.Time {
+	slot, _ := j.Due(created.Add(clockSkew))
+	return slot
 }
 
 // next is the state to write before dispatching fires: every current job's entry, with the
@@ -118,20 +139,33 @@ func next(jobs []schedules.Job, s State, fires []Fire) State {
 	return n
 }
 
-// Dispatcher starts workflow runs. Prepare does everything that starts nothing (credentials),
-// so its failure can leave the slots unrecorded; Dispatch starts one run.
+// Dispatcher starts workflow runs and reads a workflow's last one. Prepare does everything
+// that starts nothing (credentials), so its failure can leave the slots unrecorded. LastRun
+// is when GitHub created the newest run a dispatch started, found false when there is none.
+// Dispatch starts one run.
 type Dispatcher interface {
 	Prepare(ctx context.Context) error
+	LastRun(ctx context.Context, repo, file string) (created time.Time, found bool, err error)
 	Dispatch(ctx context.Context, repo, file string) error
 }
 
-// Tick is one run of the timer: lock, plan, prepare, record, dispatch. Every failure goes to log;
-// the caller reads log.Errors() for the exit code and the ping.
+// Tick is one run of the timer: lock, load, plan, record, dispatch, then ask. Every failure
+// goes to log; the caller reads log.Errors() for the exit code and the ping.
 //
 // The slots are recorded before anything is dispatched, so a crash or a failed dispatch
 // loses that slot rather than repeating it: at most once per slot. Prepare comes before the
 // record, so a GitHub or network outage before any run could start costs five minutes, not
 // the slot.
+//
+// The state lives in dir, which is in memory, so a disk that stalls cannot make a dispatch
+// late. A boot empties dir and leaves every job unknown; Tick asks GitHub for each unknown
+// job's last run and records the slot it counts for, so a boot never fires a slot that
+// already has a run. A job GitHub does not answer for stays unknown and does not fire.
+//
+// The jobs the state holds are dispatched first and the unknown ones asked about after, so
+// a slow answer about one job cannot make another late.
+//
+// A dry run writes and dispatches nothing, and asks GitHub only when d is not nil.
 func Tick(ctx context.Context, dir string, jobs []schedules.Job, now time.Time, d Dispatcher, dryRun bool, log *Log) {
 	unlock, err := lock(dir)
 	if err != nil {
@@ -145,29 +179,49 @@ func Tick(ctx context.Context, dir string, jobs []schedules.Job, now time.Time, 
 		log.Error("%v; nothing fired, and nothing will until it is repaired or removed by hand", err)
 		return
 	}
-	fires, warnings := Plan(jobs, s, now)
+	if dryRun {
+		if d != nil {
+			ask(ctx, jobs, s, now, d, log)
+		}
+		report(jobs, s, now, log)
+		return
+	}
+	s = fire(ctx, dir, jobs, jobs, s, now, d, log)
+	learned := ask(ctx, jobs, s, now, d, log)
+	if len(learned) == 0 {
+		return
+	}
+	s = next(jobs, s, nil)
+	if err := SaveState(dir, s); err != nil {
+		log.Error("save state: %v; nothing fired", err)
+		return
+	}
+	fire(ctx, dir, jobs, learned, s, now, d, log)
+}
+
+// fire dispatches every job in due that Plan returns for now: mint the token, check the
+// tick has time, record the slots, dispatch. It returns the state as recorded. jobs is the
+// whole list, for the state.
+func fire(ctx context.Context, dir string, jobs, due []schedules.Job, s State, now time.Time, d Dispatcher, log *Log) State {
+	fires, warnings := Plan(due, s, now)
 	for _, w := range warnings {
 		log.Warn("%s", w)
 	}
-	if dryRun {
-		for _, f := range fires {
-			log.Info("due %s for slot %s (last fired %s)", f.Job.ID(), stamp(f.Slot), lastFired(s, f.Job))
-		}
-		if len(fires) == 0 {
-			log.Info("nothing due")
-		}
-		return
-	}
 	if len(fires) == 0 {
-		return
+		return s
 	}
-	if err := d.Prepare(ctx); err != nil {
+	err := d.Prepare(ctx)
+	if dl, ok := ctx.Deadline(); err == nil && ok && time.Until(dl) < dispatchTime {
+		err = fmt.Errorf("less than %s of this tick's time is left", dispatchTime)
+	}
+	if err != nil {
 		log.Error("%v; nothing fired or recorded, the next tick tries again", err)
-		return
+		return s
 	}
-	if err := SaveState(dir, next(jobs, s, fires)); err != nil {
+	n := next(jobs, s, fires)
+	if err := SaveState(dir, n); err != nil {
 		log.Error("save state: %v; nothing fired", err)
-		return
+		return s
 	}
 	for _, f := range fires {
 		if err := d.Dispatch(ctx, f.Job.Repo, f.Job.File); err != nil {
@@ -175,6 +229,68 @@ func Tick(ctx context.Context, dir string, jobs []schedules.Job, now time.Time, 
 			continue
 		}
 		log.Info("fired %s for slot %s", f.Job.ID(), stamp(f.Slot))
+	}
+	return n
+}
+
+// ask asks GitHub for each unknown job's last run and puts the slot it counts for in s. It
+// returns the jobs GitHub answered for; the rest stay unknown.
+//
+// One request per job and no retry: the next tick asks again. The job asked first changes
+// every tick, so one that gets no answer cannot keep the jobs after it from being asked.
+func ask(ctx context.Context, jobs []schedules.Job, s State, now time.Time, d Dispatcher, log *Log) (learned []schedules.Job) {
+	var unknown []schedules.Job
+	for _, j := range jobs {
+		if _, ok := s[j.ID()]; !ok {
+			unknown = append(unknown, j)
+		}
+	}
+	if len(unknown) == 0 || ctx.Err() != nil {
+		return nil
+	}
+	if err := d.Prepare(ctx); err != nil {
+		log.Error("%v; GitHub got no question about %d unknown jobs, the next tick tries again", err, len(unknown))
+		return nil
+	}
+	first := int(now.Unix()/int64(tickInterval/time.Second)) % len(unknown)
+	for i := range unknown {
+		j := unknown[(first+i)%len(unknown)]
+		if ctx.Err() != nil {
+			break
+		}
+		created, found, err := d.LastRun(ctx, j.Repo, j.File)
+		if err != nil {
+			log.Error("last run of %s: %v; it does not start at this tick, and the next tick asks again", j.ID(), err)
+			continue
+		}
+		s[j.ID()] = time.Time{}
+		if found {
+			s[j.ID()] = slotOf(j, created)
+		}
+		learned = append(learned, j)
+		log.Info("asked GitHub for %s: last fired %s", j.ID(), lastFired(s, j))
+	}
+	return learned
+}
+
+// report prints what a dry run found: every job that is due, and every unknown one.
+func report(jobs []schedules.Job, s State, now time.Time, log *Log) {
+	fires, warnings := Plan(jobs, s, now)
+	for _, w := range warnings {
+		log.Warn("%s", w)
+	}
+	for _, f := range fires {
+		log.Info("due %s for slot %s (last fired %s)", f.Job.ID(), stamp(f.Slot), lastFired(s, f.Job))
+	}
+	unknown := 0
+	for _, j := range jobs {
+		if _, ok := s[j.ID()]; !ok {
+			unknown++
+			log.Info("unknown %s: no recorded slot, a tick asks GitHub for its last run", j.ID())
+		}
+	}
+	if len(fires) == 0 && unknown == 0 {
+		log.Info("nothing due")
 	}
 }
 
@@ -195,7 +311,7 @@ func lock(dir string) (func(), error) {
 func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04Z") }
 
 func lastFired(s State, j schedules.Job) string {
-	if t, ok := s[j.ID()]; ok {
+	if t, ok := s[j.ID()]; ok && !t.IsZero() {
 		return stamp(t)
 	}
 	return "never"
