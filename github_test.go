@@ -28,7 +28,7 @@ var testKey = func() *rsa.PrivateKey {
 	return k
 }()
 
-// github serves the three endpoints; dispatch answers with the statuses in order, then 204.
+// github serves the four endpoints; dispatch answers with the statuses in order, then 204.
 func github(t *testing.T, dispatch ...int) (*GitHub, *[]string, *[]time.Duration) {
 	t.Helper()
 	var hits []string
@@ -42,6 +42,11 @@ func github(t *testing.T, dispatch ...int) (*GitHub, *[]string, *[]time.Duration
 		case r.URL.Path == "/app/installations/42/access_tokens" && r.Method == "POST":
 			w.WriteHeader(201)
 			w.Write([]byte(`{"token":"ghs_test"}`))
+		case strings.HasSuffix(r.URL.Path, "/runs"):
+			if r.Header.Get("Authorization") != "Bearer ghs_test" {
+				t.Errorf("runs authorization %q", r.Header.Get("Authorization"))
+			}
+			w.Write([]byte(`{"total_count":0,"workflow_runs":[]}`))
 		case strings.HasSuffix(r.URL.Path, "/dispatches"):
 			if r.Header.Get("Authorization") != "Bearer ghs_test" {
 				t.Errorf("dispatch authorization %q", r.Header.Get("Authorization"))
@@ -64,6 +69,106 @@ func github(t *testing.T, dispatch ...int) (*GitHub, *[]string, *[]time.Duration
 		Sleep: func(d time.Duration) { slept = append(slept, d) }, Now: time.Now,
 	}
 	return g, &hits, &slept
+}
+
+// runsServer serves LastRun: each answer in order, then the last one again. An int is a
+// status with no body, a string the body of a 200.
+func runsServer(t *testing.T, answers ...any) (*GitHub, *[]string, *[]time.Duration) {
+	t.Helper()
+	var hits []string
+	var slept []time.Duration
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ghs_test" {
+			t.Errorf("authorization %q", r.Header.Get("Authorization"))
+		}
+		hits = append(hits, r.Method+" "+r.URL.RequestURI())
+		a := answers[0]
+		if len(answers) > 1 {
+			answers = answers[1:]
+		}
+		switch v := a.(type) {
+		case int:
+			w.WriteHeader(v)
+		case string:
+			w.Write([]byte(v))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	g := &GitHub{
+		API: srv.URL, AppID: "123", Owner: "jshvn", Key: testKey, HTTP: srv.Client(),
+		Sleep: func(d time.Duration) { slept = append(slept, d) }, Now: time.Now, token: "ghs_test",
+	}
+	return g, &hits, &slept
+}
+
+// After a boot LastRun is a tick's first request, so it has to mint the token itself.
+func TestLastRunGetsTheTokenFirst(t *testing.T) {
+	g, hits, _ := github(t)
+	if _, found, err := g.LastRun(context.Background(), "jshvn/hourly", "sync.yml"); err != nil || found {
+		t.Fatalf("found %v, err %v; want no run and no error", found, err)
+	}
+	want := []string{
+		"GET /users/jshvn/installation",
+		"POST /app/installations/42/access_tokens",
+		"GET /repos/jshvn/hourly/actions/workflows/sync.yml/runs",
+	}
+	if strings.Join(*hits, "\n") != strings.Join(want, "\n") {
+		t.Errorf("requests\n%s\nwant\n%s", strings.Join(*hits, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestLastRunTakesTheNewestRun(t *testing.T) {
+	g, hits, _ := runsServer(t, `{"total_count":3,"workflow_runs":[
+		{"id":2,"created_at":"2026-09-21T11:42:07Z"},
+		{"id":3,"created_at":"2026-09-21T12:42:09Z"},
+		{"id":1,"created_at":"2026-09-21T10:42:03Z"}]}`)
+	created, found, err := g.LastRun(context.Background(), "jshvn/hourly", "sync.yml")
+	if err != nil || !found || !created.Equal(time.Date(2026, 9, 21, 12, 42, 9, 0, time.UTC)) {
+		t.Errorf("LastRun = %v, %v, %v; want the run of 12:42:09", created, found, err)
+	}
+	want := "GET /repos/jshvn/hourly/actions/workflows/sync.yml/runs?event=workflow_dispatch&per_page=5"
+	if len(*hits) != 1 || (*hits)[0] != want {
+		t.Errorf("requests %v; want %s", *hits, want)
+	}
+}
+
+func TestLastRunOfAWorkflowWithNoRuns(t *testing.T) {
+	g, _, _ := runsServer(t, `{"total_count":0,"workflow_runs":[]}`)
+	if created, found, err := g.LastRun(context.Background(), "jshvn/hourly", "sync.yml"); err != nil || found || !created.IsZero() {
+		t.Errorf("LastRun = %v, %v, %v; want no run and no error", created, found, err)
+	}
+}
+
+// An answer without the list of runs has to be an error: read as "no runs", it would fire
+// the job again for a slot that already has a run.
+func TestLastRunRejectsAnAnswerWithNoList(t *testing.T) {
+	for _, body := range []string{`{}`, `{"message":"Server Error"}`, `{"total_count":1,"workflow_runs":null}`, `not json`, ``,
+		`{"total_count":1,"workflow_runs":[{"created_at":"not a time"}]}`,
+		`{"total_count":1,"workflow_runs":[{"created_at":"2026-09-21T12:42:09Z"}`,
+		`{"workflow_runs":[{"created_at":"2026-09-21T12:42:09Z"}]}`,
+		// each of these says the workflow has runs, and gives no time for one
+		`{"total_count":7,"workflow_runs":[]}`,
+		`{"total_count":0,"workflow_runs":[{"created_at":"2026-09-21T12:42:09Z"}]}`,
+		`{"total_count":1,"workflow_runs":[{"id":1}]}`,
+		`{"total_count":1,"workflow_runs":[{"id":1,"created_at":null}]}`,
+		`{"total_count":1,"workflow_runs":[null]}`,
+		`{"total_count":2,"workflow_runs":[{"created_at":"2026-09-21T12:42:09Z"},{"id":2}]}`} {
+		g, _, _ := runsServer(t, body)
+		if created, found, err := g.LastRun(context.Background(), "jshvn/hourly", "sync.yml"); err == nil {
+			t.Errorf("body %q: LastRun = %v, %v, no error; want an error", body, created, found)
+		}
+	}
+}
+
+// LastRun sends one request: the next tick asks again, and a retry here would spend the
+// time the dispatches need.
+func TestLastRunDoesNotTryAgain(t *testing.T) {
+	for _, status := range []int{503, 429, 404} {
+		g, hits, slept := runsServer(t, status, `{"total_count":1,"workflow_runs":[{"created_at":"2026-09-21T12:42:09Z"}]}`)
+		if _, _, err := g.LastRun(context.Background(), "jshvn/hourly", "sync.yml"); err == nil || len(*hits) != 1 || len(*slept) != 0 {
+			t.Errorf("status %d: err %v, hits %v, slept %v; want an error after one request", status, err, *hits, *slept)
+		}
+	}
 }
 
 func TestDispatchMintsOnceAndDispatches(t *testing.T) {

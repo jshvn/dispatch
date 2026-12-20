@@ -32,7 +32,7 @@ in
       description = "jshvn-dispatch tick, every five minutes";
       wantedBy = [ "timers.target" ];
       # :02, :07 .. :42 .. :57, so the slot minute is always a tick. UTC whatever the host's
-      # zone. No Persistent=: every tick reconciles from the state file, so a missed tick is
+      # zone. No Persistent=: every tick reconciles from the state, so a missed tick is
       # caught up by the next one.
       timerConfig.OnCalendar = "*:02/5 UTC";
     };
@@ -46,7 +46,11 @@ in
         ExecStart = "${package}/bin/jshvn-dispatch";
         TimeoutStartSec = "4min";
         DynamicUser = true;
-        StateDirectory = "jshvn-dispatch";
+        # The state lives in the runtime directory, in memory, so a disk that stalls cannot
+        # make a dispatch late. systemd keeps it between ticks; a boot empties it, and the
+        # tick then asks GitHub for each job's last run.
+        RuntimeDirectory = "jshvn-dispatch";
+        RuntimeDirectoryPreserve = true;
         LoadCredential = [
           "app-id:${cfg.appIdFile}"
           "private-key:${cfg.privateKeyFile}"
@@ -54,7 +58,9 @@ in
         ];
         ProtectSystem = "strict";
         ProtectHome = true;
-        PrivateTmp = true;
+        # "disconnected" gives the unit a /tmp in memory; `true` has systemd make two
+        # directories on the host's disk at every tick.
+        PrivateTmp = "disconnected";
         PrivateDevices = true;
         NoNewPrivileges = true;
         CapabilityBoundingSet = "";

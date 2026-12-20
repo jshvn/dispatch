@@ -1,7 +1,7 @@
 package main
 
 // The GitHub App's side: sign a JWT, find the App's installation on the account, mint an
-// installation token, dispatch a workflow. No SDK, three requests.
+// installation token, read a workflow's last run, dispatch a workflow. No SDK, four requests.
 
 import (
 	"bytes"
@@ -122,6 +122,52 @@ func (g *GitHub) Dispatch(ctx context.Context, repo, file string) error {
 	_, err := g.call(ctx, "POST", "/repos/"+repo+"/actions/workflows/"+file+"/dispatches", g.token,
 		[]byte(`{"ref":"main","inputs":{}}`), false)
 	return err
+}
+
+// lastRunPage is how many runs LastRun asks for. GitHub sends the newest first, though its
+// documentation does not promise an order; taking the newest of the page keeps a shuffle
+// within it harmless.
+const lastRunPage = 5
+
+// LastRun is when GitHub created the workflow's newest run that a workflow_dispatch started,
+// found false when it has none. A workflow with no runs fires at once, so anything short of
+// a whole answer is an error: no count, no list, a count the list contradicts, a run with
+// no time.
+//
+// One request, no retry: the next tick asks again, and a request that gets no answer must
+// not spend the tick's time.
+func (g *GitHub) LastRun(ctx context.Context, repo, file string) (time.Time, bool, error) {
+	if err := g.Prepare(ctx); err != nil {
+		return time.Time{}, false, err
+	}
+	path := fmt.Sprintf("/repos/%s/actions/workflows/%s/runs?event=workflow_dispatch&per_page=%d", repo, file, lastRunPage)
+	b, err := g.once(ctx, "GET", path, g.token, nil)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	var page struct {
+		Total *int `json:"total_count"`
+		Runs  *[]struct {
+			CreatedAt time.Time `json:"created_at"`
+		} `json:"workflow_runs"`
+	}
+	bad := fmt.Errorf("runs of %s/%s: no full list of runs in %.200s", repo, file, b)
+	if err := json.Unmarshal(b, &page); err != nil || page.Total == nil || page.Runs == nil {
+		return time.Time{}, false, bad
+	}
+	if (*page.Total > 0) != (len(*page.Runs) > 0) {
+		return time.Time{}, false, bad
+	}
+	var last time.Time
+	for _, r := range *page.Runs {
+		if r.CreatedAt.IsZero() {
+			return time.Time{}, false, bad
+		}
+		if r.CreatedAt.After(last) {
+			last = r.CreatedAt
+		}
+	}
+	return last, !last.IsZero(), nil
 }
 
 func (g *GitHub) mint(ctx context.Context) (string, error) {
